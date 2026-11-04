@@ -1,0 +1,23 @@
+# Data and training outputs
+data/
+runs/
+logs/
+checkpoints/
+
+# Model weights
+*.pt
+*.safetensors
+*.bin
+
+# Hugging Face cache
+hf_cache/
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+
+# OS files
+.DS_Store
+Thumbs.db
