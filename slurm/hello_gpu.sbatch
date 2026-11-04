@@ -14,7 +14,7 @@
 # The log folder must exist before submitting (see README Phase 0 checklist).
 
 # TODO: replace <MODEL_DIR> with a real model folder. Keep the quotes.
-MODEL_PATH="/common/data/models/<MODEL_DIR>"
+MODEL_PATH="/common/data/models/meta--Llama-3.2-3B-Instruct"
 
 cd "$SLURM_SUBMIT_DIR" || exit 1
 echo "Job $SLURM_JOB_ID on $(hostname), working dir: $(pwd)"
