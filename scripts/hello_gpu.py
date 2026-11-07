@@ -27,7 +27,7 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
         local_files_only=True,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
     ).to("cuda")
     model.eval()
 
