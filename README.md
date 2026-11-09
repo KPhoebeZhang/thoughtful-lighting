@@ -32,3 +32,8 @@ Code is edited on Windows and Mac machines, synced through this GitHub repo, and
 ## Phase 1 checklist
 
 - [ ] `src/state_model.py`: define states, settings, sensors, snapshot/action schemas, validation, and weighted random sampling
+
+## Phase 2 checklist
+
+- [ ] `src/lamp.py`: SimulatedLamp, parse_action_text, handle_command, DummyBrain, --demo
+- [ ] `tests/test_lamp.py`: unit tests for lamp simulation
