@@ -16,6 +16,55 @@ from state_model import SENSORS, validate_action
 # which kind of response to return without inspecting arbitrary words.
 _QA_MARKER = "JSON array of question-and-answer pairs"
 
+# ---------------------------------------------------------------------------
+# Tunable constants
+# ---------------------------------------------------------------------------
+
+# Brightness bands: (max_value_inclusive, plain-language label).
+# Valid brightness range: 1-100.
+BRIGHTNESS_BANDS = (
+    (20,  "very dim"),
+    (40,  "dim"),
+    (60,  "medium"),
+    (80,  "bright"),
+    (100, "very bright"),
+)
+
+# Hour-of-day labels: (max_hour_inclusive, plain-language label).
+# Valid hour range: 0-23.
+HOUR_LABELS = (
+    (5,  "late night"),
+    (11, "morning"),
+    (17, "afternoon"),
+    (21, "evening"),
+    (23, "night"),
+)
+
+# Normalized stay-put phrases (lowercase, no punctuation, single spaces).
+# reject_stay_put_command checks these as whole-word sequences using
+# space-padding so "as is" does not match "has issues".
+_STAY_PUT_PHRASES = (
+    "as is",
+    "as it is",
+    "unchanged",
+    "no change",
+    "no changes",
+    "current settings",
+    "current state",
+    "current brightness",
+    "current color",
+    "same settings",
+    "same state",
+    "same brightness",
+    "keep it the same",
+    "keep the same",
+    "keep the current",
+    "maintain the current",
+    "maintain the same",
+    "leave it as",
+    "leave unchanged",
+)
+
 
 # ---------------------------------------------------------------------------
 # Snapshot / action helpers
@@ -59,47 +108,98 @@ def is_duplicate(command, seen, threshold=0.5):
 
 
 # ---------------------------------------------------------------------------
+# Stay-put filter
+# ---------------------------------------------------------------------------
+
+def reject_stay_put_command(command):
+    """Return (True, reason) if command is a stay-put / no-op instruction.
+
+    Checks _STAY_PUT_PHRASES as whole-word sequences by space-padding both
+    the normalized command and each phrase, so "as is" does not match
+    "has issues" and "no change" does not match "piano changes".
+    """
+    padded = " " + _normalize(command) + " "
+    for phrase in _STAY_PUT_PHRASES:
+        if f" {phrase} " in padded:
+            return True, f"stay-put phrase: '{phrase}'"
+    return False, ""
+
+
+# ---------------------------------------------------------------------------
+# Label helpers (private — use the module-level constants to adjust)
+# ---------------------------------------------------------------------------
+
+def _brightness_label(b):
+    for max_val, label in BRIGHTNESS_BANDS:
+        if b <= max_val:
+            return label
+    return BRIGHTNESS_BANDS[-1][1]
+
+
+def _hour_label(h):
+    for max_h, label in HOUR_LABELS:
+        if h <= max_h:
+            return label
+    return HOUR_LABELS[-1][1]
+
+
+# ---------------------------------------------------------------------------
 # Prompt builders
 # ---------------------------------------------------------------------------
 
 def _describe_state(snapshot, device_name):
-    """Build a compact state block with valid ranges for prompt injection."""
+    """Build a compact state block with valid ranges and plain-language labels."""
     lines = [f"Device: {device_name}"]
     lines.append(f"  state: {snapshot['state']}")
     if snapshot["state"] == "on":
+        b = snapshot["brightness"]
         lines.append(
-            f"  brightness: {snapshot['brightness']} (valid range: 1-100)"
+            f"  brightness: {b} ({_brightness_label(b)}; valid range: 1-100)"
         )
         c = snapshot["color"]
         lines.append(
             f"  color: r={c['r']}, g={c['g']}, b={c['b']} (each in range 0-255)"
         )
-    lines.append(f"  hour: {snapshot['hour']} (valid range: 0-23)")
+    h = snapshot["hour"]
+    lines.append(f"  hour: {h} ({_hour_label(h)}; valid range: 0-23)")
     lines.append(f"  someone_home: {str(snapshot['someone_home']).lower()}")
     return "\n".join(lines)
 
 
 def build_action_prompt(snapshot, device_name="smart lamp"):
     desc = _describe_state(snapshot, device_name)
+    h_label = _hour_label(snapshot["hour"])
+    home = str(snapshot["someone_home"]).lower()
     return (
         f"You are helping to train a {device_name} assistant.\n\n"
-        f"The lamp is in this state:\n{desc}\n\n"
-        f"Imagine a brief, natural situation where a user at hour {snapshot['hour']} "
-        f"(someone home: {str(snapshot['someone_home']).lower()}) would want the lamp "
-        f"in exactly this state. Write ONE short command the user might say to request "
-        f"this. Be direct and natural, as if speaking to a smart assistant.\n\n"
+        f"The lamp's TARGET state (what the user wants it to CHANGE TO) is:\n{desc}\n\n"
+        f"The lamp may currently be off or at completely different settings. "
+        f"Imagine a brief, natural situation during the {h_label} (hour {snapshot['hour']}) "
+        f"with someone home: {home}, where the user asks the lamp to change to this target "
+        f"state. Write ONE short command the user might say. Describe the desired result "
+        f"using natural language (brightness feel, color mood, on/off) and the time and "
+        f"occupancy context. Do NOT quote raw numbers.\n\n"
+        f"IMPORTANT: Do NOT use 'keep', 'maintain', 'leave it', 'as is', 'unchanged', "
+        f"'same', or 'current' — the user is requesting a change to the lamp, not asking "
+        f"to preserve existing settings.\n\n"
         f'Respond with JSON only:\n{{"command": "your command here"}}'
     )
 
 
-def build_action_retry_prompt(snapshot, previous_command, device_name="smart lamp"):
+def build_action_retry_prompt(snapshot, previous_command, device_name="smart lamp",
+                               rejection_reason="too similar to an existing command"):
     desc = _describe_state(snapshot, device_name)
+    h_label = _hour_label(snapshot["hour"])
+    home = str(snapshot["someone_home"]).lower()
     return (
         f"You are helping to train a {device_name} assistant.\n\n"
-        f"The lamp is in this state:\n{desc}\n\n"
-        f'The previous command "{previous_command}" was too similar to an existing one. '
-        f"Please imagine a DIFFERENT situation or phrasing. Write ONE short command "
-        f"a user might say to request this state.\n\n"
+        f"The lamp's TARGET state (what the user wants it to CHANGE TO) is:\n{desc}\n\n"
+        f'The previous command "{previous_command}" was rejected because: '
+        f"{rejection_reason}. Please write a DIFFERENT command that describes the "
+        f"desired outcome naturally. Think of a different scenario during the "
+        f"{h_label} (hour {snapshot['hour']}) with someone home: {home}.\n\n"
+        f"IMPORTANT: Do NOT use 'keep', 'maintain', 'leave it', 'as is', 'unchanged', "
+        f"'same', or 'current' — the user is requesting a change to the lamp.\n\n"
         f'Respond with JSON only:\n{{"command": "your command here"}}'
     )
 
@@ -113,11 +213,35 @@ def build_explanation_prompt(snapshot, device_name="smart lamp"):
     fields.append("hour (what time of day is it; valid range 0-23)")
     fields.append("someone_home (is someone home; true or false)")
     field_list = "\n".join(f"- {f}" for f in fields)
+
+    # Reasoning examples are state-aware so "brightness" and "0-255" do not
+    # appear in the off-state prompt (they are absent from _describe_state too).
+    reasoning_lines = [
+        "Additionally, write at least 2 reasoning questions whose answers can be "
+        "verified from the values above. Use question types such as:",
+    ]
+    if snapshot["state"] == "on":
+        reasoning_lines += [
+            "- 'Which color channel (r, g, or b) has the highest value?' "
+            "(answer: compare the three r, g, b values)",
+            "- 'Is the brightness more than half of the maximum?' "
+            "(answer: compare brightness to 50, half of 100)",
+        ]
+    reasoning_lines += [
+        "- 'Is the hour in the first half of the day?' "
+        "(answer: compare hour to 12)",
+        "- 'Is someone home?' "
+        "(answer: state the value and what it implies for lamp usage)",
+        "All answers must be grounded only in the values shown above.",
+    ]
+    reasoning_instruction = "\n".join(reasoning_lines)
+
     return (
         f"You are helping to train a {device_name} assistant.\n\n"
         f"The lamp is in this state:\n{desc}\n\n"
         f"Write one question-and-answer pair for each of the following fields, "
         f"grounded in the exact values shown above:\n{field_list}\n\n"
+        f"{reasoning_instruction}\n\n"
         f"Respond with a {_QA_MARKER}:\n"
         f'[{{"question": "...", "answer": "..."}}, ...]'
     )
@@ -244,7 +368,7 @@ def build_records(
 
     Returns (records, failures) where both are lists of dicts.
     failures entries have keys 'stage' and 'reason'.
-    Action and explanation records are treated as a pair: if no diverse
+    Action and explanation records are treated as a pair: if no usable
     command is found after max_retries, explanation is skipped too.
     """
     if seen_commands is None:
@@ -262,22 +386,36 @@ def build_records(
     # --- Command / action ---
     command = None
     last_valid_cmd = None
+    last_rejection_reason = "too similar to an existing command"
+
     for _ in range(max_retries):
         if last_valid_cmd is None:
             prompt = build_action_prompt(snapshot)
         else:
-            prompt = build_action_retry_prompt(snapshot, last_valid_cmd)
+            prompt = build_action_retry_prompt(
+                snapshot, last_valid_cmd, rejection_reason=last_rejection_reason
+            )
 
         raw = teacher(prompt, 128)
-        cmd, reason = parse_teacher_command(raw)
+        cmd, parse_reason = parse_teacher_command(raw)
         if cmd is None:
-            failures.append({"stage": "parse_command", "reason": reason})
+            failures.append({"stage": "parse_command", "reason": parse_reason})
             continue
 
-        last_valid_cmd = cmd
+        stay, stay_reason = reject_stay_put_command(cmd)
+        if stay:
+            failures.append({"stage": "stay_put", "reason": stay_reason})
+            last_valid_cmd = cmd
+            last_rejection_reason = (
+                "describes the current state rather than a desired outcome"
+            )
+            continue
+
         dup, dup_reason = is_duplicate(cmd, seen_commands, diversity_threshold)
         if dup:
             failures.append({"stage": "diversity", "reason": dup_reason})
+            last_valid_cmd = cmd
+            last_rejection_reason = "too similar to an existing command"
             continue
 
         command = cmd

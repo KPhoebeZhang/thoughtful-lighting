@@ -18,6 +18,8 @@ sys.path.insert(
 
 from state_model import validate_action
 from synthesis import (
+    BRIGHTNESS_BANDS,
+    HOUR_LABELS,
     _QA_MARKER,
     action_from_snapshot,
     build_action_prompt,
@@ -27,6 +29,7 @@ from synthesis import (
     is_duplicate,
     parse_teacher_command,
     parse_teacher_qa,
+    reject_stay_put_command,
 )
 
 # ---------------------------------------------------------------------------
@@ -82,6 +85,73 @@ class TestActionFromSnapshot(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# reject_stay_put_command
+# ---------------------------------------------------------------------------
+
+class TestRejectStayPutCommand(unittest.TestCase):
+
+    # True positives — stay-put commands that should be rejected
+
+    def test_rejects_as_is(self):
+        ok, reason = reject_stay_put_command("Keep the lamp as is.")
+        self.assertTrue(ok)
+        self.assertIn("as is", reason)
+
+    def test_rejects_maintain_current(self):
+        ok, _ = reject_stay_put_command("Maintain the current settings.")
+        self.assertTrue(ok)
+
+    def test_rejects_unchanged(self):
+        ok, _ = reject_stay_put_command("Leave it unchanged.")
+        self.assertTrue(ok)
+
+    def test_rejects_no_change(self):
+        ok, _ = reject_stay_put_command("No change needed.")
+        self.assertTrue(ok)
+
+    def test_rejects_current_settings(self):
+        ok, _ = reject_stay_put_command("Keep the current brightness please.")
+        self.assertTrue(ok)
+
+    def test_rejects_same_state(self):
+        ok, _ = reject_stay_put_command("Keep it the same as now.")
+        self.assertTrue(ok)
+
+    def test_reason_nonempty_on_rejection(self):
+        ok, reason = reject_stay_put_command("Maintain the current settings.")
+        self.assertTrue(ok)
+        self.assertNotEqual(reason, "")
+
+    # Whole-word false-positive prevention
+
+    def test_no_match_has_issues(self):
+        # "as is" must not match "has issues"
+        ok, _ = reject_stay_put_command("The room has issues with the lighting.")
+        self.assertFalse(ok)
+
+    def test_no_match_piano_changes(self):
+        # "no change" must not match "piano changes"
+        ok, _ = reject_stay_put_command("Play some piano changes in the background.")
+        self.assertFalse(ok)
+
+    # Accepted commands — bare "keep"/"maintain" are not banned
+
+    def test_accepts_specific_outcome(self):
+        ok, _ = reject_stay_put_command("Turn on a warm bright light for reading.")
+        self.assertFalse(ok)
+
+    def test_accepts_time_context(self):
+        ok, _ = reject_stay_put_command("It's evening, set a cozy glow.")
+        self.assertFalse(ok)
+
+    def test_accepts_keep_bright(self):
+        # "keep" alone is not in any banned phrase; only specific stay-put
+        # combinations are blocked.
+        ok, _ = reject_stay_put_command("Keep it bright, I'm working.")
+        self.assertFalse(ok)
+
+
+# ---------------------------------------------------------------------------
 # Prompt builders
 # ---------------------------------------------------------------------------
 
@@ -97,6 +167,25 @@ class TestPromptBuilding(unittest.TestCase):
         p = build_action_prompt(_ON_SNAP)
         self.assertIn(str(_ON_SNAP["hour"]), p)
         self.assertIn("true", p.lower())
+
+    def test_action_prompt_framing_mentions_change(self):
+        p = build_action_prompt(_ON_SNAP)
+        self.assertTrue("CHANGE" in p or "change" in p)
+
+    def test_action_prompt_no_stay_put_instruction(self):
+        p = build_action_prompt(_ON_SNAP)
+        # At least one of the banned words must appear in the prohibition notice.
+        self.assertTrue(any(w in p for w in ("maintain", "keep", "unchanged")))
+
+    def test_action_prompt_contains_brightness_label(self):
+        p = build_action_prompt(_ON_SNAP)  # brightness 70 → "bright"
+        band_labels = [label for _, label in BRIGHTNESS_BANDS]
+        self.assertTrue(any(label in p for label in band_labels))
+
+    def test_action_prompt_contains_hour_label(self):
+        p = build_action_prompt(_ON_SNAP)  # hour 20 → "evening"
+        hour_label_values = [label for _, label in HOUR_LABELS]
+        self.assertTrue(any(label in p for label in hour_label_values))
 
     def test_explanation_prompt_on_contains_all_fields(self):
         p = build_explanation_prompt(_ON_SNAP)
@@ -116,6 +205,16 @@ class TestPromptBuilding(unittest.TestCase):
         p = build_action_retry_prompt(_ON_SNAP, "turn on the lamp")
         self.assertIn("turn on the lamp", p)
 
+    def test_retry_prompt_custom_reason(self):
+        p = build_action_retry_prompt(
+            _ON_SNAP, "turn on the lamp", rejection_reason="test reason here"
+        )
+        self.assertIn("test reason here", p)
+
+    def test_retry_prompt_no_stay_put_instruction_present(self):
+        p = build_action_retry_prompt(_ON_SNAP, "some command")
+        self.assertTrue(any(w in p for w in ("maintain", "keep", "unchanged")))
+
     def test_qa_marker_in_explanation_prompt(self):
         p = build_explanation_prompt(_ON_SNAP)
         self.assertIn(_QA_MARKER, p)
@@ -125,6 +224,23 @@ class TestPromptBuilding(unittest.TestCase):
         self.assertNotIn(_QA_MARKER, p)
         p2 = build_action_retry_prompt(_ON_SNAP, "some command")
         self.assertNotIn(_QA_MARKER, p2)
+
+    def test_explanation_prompt_contains_reasoning_instruction(self):
+        p = build_explanation_prompt(_ON_SNAP)
+        self.assertIn("reasoning", p)
+
+    def test_explanation_prompt_contains_verifiable_question_types(self):
+        p = build_explanation_prompt(_ON_SNAP)
+        self.assertTrue(
+            "color channel" in p or "half of the maximum" in p or "first half" in p
+        )
+
+    def test_explanation_prompt_off_reasoning_has_no_brightness(self):
+        # Reasoning examples for off-state must not mention brightness or color.
+        p = build_explanation_prompt(_OFF_SNAP)
+        self.assertIn("reasoning", p)
+        self.assertNotIn("brightness", p)
+        self.assertNotIn("color channel", p)
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +280,6 @@ class TestParseTeacherCommand(unittest.TestCase):
         self.assertIsNone(cmd)
 
     def test_tries_later_blocks_on_bad_first(self):
-        # First block is broken JSON; second is valid.
         text = '{bad} {"command": "Turn on the lamp"}'
         cmd, _ = parse_teacher_command(text)
         self.assertEqual(cmd, "Turn on the lamp")
@@ -210,7 +325,6 @@ class TestParseTeacherQA(unittest.TestCase):
         self.assertEqual(pairs, [])
 
     def test_tries_later_blocks_on_bad_first(self):
-        # First block is broken; second is valid.
         text = '[{bad}] [{"question": "Q?", "answer": "A."}]'
         pairs, _ = parse_teacher_qa(text)
         self.assertEqual(len(pairs), 1)
@@ -228,7 +342,6 @@ class TestIsDuplicate(unittest.TestCase):
         self.assertTrue(dup)
 
     def test_normalized_match(self):
-        # Punctuation and case differ but normalize to the same string.
         dup, _ = is_duplicate("Turn on the lamp!", ["turn on the lamp"])
         self.assertTrue(dup)
 
@@ -338,6 +451,31 @@ class TestBuildRecords(unittest.TestCase):
         self.assertEqual(len(action_recs), 1)
         ok, reason = validate_action(action_recs[0]["action"], _OFF_SNAP)
         self.assertTrue(ok, reason)
+
+    def test_stay_put_command_logged_as_failure(self):
+        def always_stayput(prompt, max_new_tokens=128):
+            return '{"command": "Maintain the current state."}'
+
+        records, failures = build_records(_ON_SNAP, always_stayput, max_retries=3)
+        self.assertEqual(records, [])
+        self.assertGreater(len(failures), 0)
+        self.assertTrue(all(f["stage"] == "stay_put" for f in failures))
+
+    def test_stay_put_then_valid_produces_record(self):
+        call_count = [0]
+
+        def stayput_then_valid(prompt, max_new_tokens=128):
+            call_count[0] += 1
+            if _QA_MARKER in prompt:
+                return _VALID_QA_JSON
+            if call_count[0] == 1:
+                return '{"command": "Maintain the current settings."}'
+            return _VALID_CMD_JSON
+
+        records, failures = build_records(_ON_SNAP, stayput_then_valid, max_retries=3)
+        action_recs = [r for r in records if r["type"] == "action"]
+        self.assertEqual(len(action_recs), 1)
+        self.assertTrue(any(f["stage"] == "stay_put" for f in failures))
 
 
 # ---------------------------------------------------------------------------

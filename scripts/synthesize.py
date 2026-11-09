@@ -35,22 +35,52 @@ _DUMMY_COMMANDS = [
     '{"command": "Full brightness please, I\'m cooking."}',
 ]
 
-_DUMMY_QA_RESPONSE = json.dumps([
-    {"question": "What state is the lamp in?", "answer": "The lamp is on."},
-    {"question": "What time of day is it?", "answer": "It is hour 12, which is noon."},
-    {"question": "Is someone home?", "answer": "Yes, someone is home."},
+# Separate QA fixtures for on- and off-state so dry-run output is not misleading.
+# DummyTeacher detects state by checking "  state: off" in the prompt (from _describe_state).
+_DUMMY_QA_ON = json.dumps([
+    {"question": "What state is the lamp in?",
+     "answer": "The lamp is on."},
+    {"question": "What is the brightness setting?",
+     "answer": "The brightness is a value in the valid range of 1-100."},
+    {"question": "What is the color setting?",
+     "answer": "The color is an r, g, b triplet with each channel in 0-255."},
+    {"question": "What time of day is it?",
+     "answer": "The hour value indicates the time of day on a 0-23 scale."},
+    {"question": "Is someone home?",
+     "answer": "The someone_home field indicates whether a person is present."},
+    {"question": "Is the brightness more than half of the maximum?",
+     "answer": "Half of the maximum brightness of 100 is 50; whether this value exceeds 50 depends on the specific brightness shown."},
+    {"question": "Which color channel has the highest value?",
+     "answer": "Comparing the r, g, and b values shows which channel is dominant."},
+])
+
+_DUMMY_QA_OFF = json.dumps([
+    {"question": "What state is the lamp in?",
+     "answer": "The lamp is off."},
+    {"question": "What time of day is it?",
+     "answer": "The hour value indicates the time of day on a 0-23 scale."},
+    {"question": "Is someone home?",
+     "answer": "The someone_home field indicates whether a person is present."},
+    {"question": "Is the hour in the first half of the day?",
+     "answer": "Hours 0 through 11 are in the first half of the 0-23 range."},
+    {"question": "Is the lamp at maximum brightness?",
+     "answer": "The lamp is off and has no active brightness setting."},
 ])
 
 
 class DummyTeacher:
-    """Scripted teacher for --dry-run; uses _QA_MARKER to route responses."""
+    """Scripted teacher for --dry-run; uses _QA_MARKER to route responses.
+
+    QA responses are state-aware: checks for '  state: off' in the prompt
+    (the two-space prefix comes from _describe_state) to pick the right fixture.
+    """
 
     def __init__(self):
         self._cmd_index = 0
 
     def __call__(self, prompt, max_new_tokens=128):
         if _QA_MARKER in prompt:
-            return _DUMMY_QA_RESPONSE
+            return _DUMMY_QA_OFF if "  state: off" in prompt else _DUMMY_QA_ON
         resp = _DUMMY_COMMANDS[self._cmd_index % len(_DUMMY_COMMANDS)]
         self._cmd_index += 1
         return resp
