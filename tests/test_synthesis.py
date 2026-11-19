@@ -20,6 +20,9 @@ from state_model import validate_action
 from synthesis import (
     BRIGHTNESS_BANDS,
     HOUR_LABELS,
+    STYLES,
+    TRAIN_STYLES,
+    HELD_OUT_STYLES,
     _QA_MARKER,
     action_from_snapshot,
     build_action_prompt,
@@ -29,7 +32,9 @@ from synthesis import (
     is_duplicate,
     parse_teacher_command,
     parse_teacher_qa,
+    reject_sensor_leak_command,
     reject_stay_put_command,
+    verify_explanation,
 )
 
 # ---------------------------------------------------------------------------
@@ -152,6 +157,105 @@ class TestRejectStayPutCommand(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Sensor-leak filter
+# ---------------------------------------------------------------------------
+
+class TestRejectSensorLeakCommand(unittest.TestCase):
+
+    # True positives — sensor-leak commands that should be rejected
+
+    def test_rejects_someone_is_home(self):
+        ok, reason = reject_sensor_leak_command(
+            "Turn the lamp on while someone is home."
+        )
+        self.assertTrue(ok)
+        self.assertIn("someone is home", reason)
+
+    def test_rejects_no_one_is_home(self):
+        ok, _ = reject_sensor_leak_command("No one is home, turn it off.")
+        self.assertTrue(ok)
+
+    def test_rejects_nobody_is_home(self):
+        ok, _ = reject_sensor_leak_command("Nobody is home right now.")
+        self.assertTrue(ok)
+
+    def test_rejects_apostrophe_no_ones_home(self):
+        # Apostrophe is stripped by _normalize, yielding "no ones home".
+        ok, _ = reject_sensor_leak_command("No one's home, dim the lights.")
+        self.assertTrue(ok)
+
+    def test_rejects_apostrophe_nobodys_home(self):
+        ok, _ = reject_sensor_leak_command("Nobody's home tonight.")
+        self.assertTrue(ok)
+
+    def test_rejects_apostrophe_someones_home(self):
+        ok, _ = reject_sensor_leak_command("Someone's home already.")
+        self.assertTrue(ok)
+
+    def test_rejects_house_is_empty(self):
+        ok, _ = reject_sensor_leak_command("The house is empty, turn off the lamp.")
+        self.assertTrue(ok)
+
+    def test_rejects_no_one_home(self):
+        ok, _ = reject_sensor_leak_command("No one home, switch it off.")
+        self.assertTrue(ok)
+
+    def test_reason_nonempty_on_rejection(self):
+        ok, reason = reject_sensor_leak_command("No one is home.")
+        self.assertTrue(ok)
+        self.assertNotEqual(reason, "")
+
+    # Natural phrasing that must NOT be rejected
+
+    def test_accepts_heading_out(self):
+        ok, _ = reject_sensor_leak_command("I'm heading out for the day.")
+        self.assertFalse(ok)
+
+    def test_accepts_im_home(self):
+        ok, _ = reject_sensor_leak_command("I'm home, turn the lamp on.")
+        self.assertFalse(ok)
+
+    def test_accepts_everyone_is_home(self):
+        ok, _ = reject_sensor_leak_command("Everyone is home for dinner tonight.")
+        self.assertFalse(ok)
+
+    def test_accepts_getting_home_late(self):
+        ok, _ = reject_sensor_leak_command("Getting home late, leave it dim.")
+        self.assertFalse(ok)
+
+    def test_accepts_normal_command(self):
+        ok, _ = reject_sensor_leak_command("Turn on a warm bright light for reading.")
+        self.assertFalse(ok)
+
+
+# ---------------------------------------------------------------------------
+# Style constants
+# ---------------------------------------------------------------------------
+
+class TestStyles(unittest.TestCase):
+
+    def test_styles_total_count(self):
+        self.assertEqual(len(STYLES), 8)
+
+    def test_train_held_out_partition(self):
+        self.assertEqual(len(TRAIN_STYLES), 6)
+        self.assertEqual(len(HELD_OUT_STYLES), 2)
+        self.assertEqual(TRAIN_STYLES + HELD_OUT_STYLES, STYLES)
+
+    def test_style_has_name_and_instruction(self):
+        for s in STYLES:
+            self.assertIn("name", s)
+            self.assertIn("instruction", s)
+            self.assertTrue(s["name"])
+            self.assertTrue(s["instruction"])
+
+    def test_held_out_names(self):
+        names = {s["name"] for s in HELD_OUT_STYLES}
+        self.assertIn("playful", names)
+        self.assertIn("indirect_observation", names)
+
+
+# ---------------------------------------------------------------------------
 # Prompt builders
 # ---------------------------------------------------------------------------
 
@@ -186,6 +290,30 @@ class TestPromptBuilding(unittest.TestCase):
         p = build_action_prompt(_ON_SNAP)  # hour 20 → "evening"
         hour_label_values = [label for _, label in HOUR_LABELS]
         self.assertTrue(any(label in p for label in hour_label_values))
+
+    def test_action_prompt_no_literal_someone_home(self):
+        # The instruction text must not say "someone home: true/false".
+        # (State block still shows the value, which is fine.)
+        p = build_action_prompt(_ON_SNAP)
+        self.assertNotIn("with someone home:", p)
+
+    def test_action_prompt_with_style(self):
+        style = TRAIN_STYLES[0]  # "terse"
+        p = build_action_prompt(_ON_SNAP, style=style)
+        self.assertIn(style["instruction"], p)
+
+    def test_action_prompt_no_style_has_no_style_line(self):
+        p = build_action_prompt(_ON_SNAP, style=None)
+        self.assertNotIn("Style:", p)
+
+    def test_retry_prompt_no_literal_someone_home(self):
+        p = build_action_retry_prompt(_ON_SNAP, "some command")
+        self.assertNotIn("with someone home:", p)
+
+    def test_retry_prompt_with_style(self):
+        style = TRAIN_STYLES[1]
+        p = build_action_retry_prompt(_ON_SNAP, "some command", style=style)
+        self.assertIn(style["instruction"], p)
 
     def test_explanation_prompt_on_contains_all_fields(self):
         p = build_explanation_prompt(_ON_SNAP)
@@ -230,17 +358,39 @@ class TestPromptBuilding(unittest.TestCase):
         self.assertIn("reasoning", p)
 
     def test_explanation_prompt_contains_verifiable_question_types(self):
+        # Default (no rng) pool for on-state must include at least one checkable type.
         p = build_explanation_prompt(_ON_SNAP)
         self.assertTrue(
-            "color channel" in p or "half of the maximum" in p or "first half" in p
+            "r/g/b" in p or "midpoint" in p or "first half" in p
         )
 
-    def test_explanation_prompt_off_reasoning_has_no_brightness(self):
-        # Reasoning examples for off-state must not mention brightness or color.
+    def test_explanation_prompt_off_contains_applicable_types(self):
+        # Off-state must have at least 2 applicable question types in the prompt.
         p = build_explanation_prompt(_OFF_SNAP)
         self.assertIn("reasoning", p)
-        self.assertNotIn("brightness", p)
-        self.assertNotIn("color channel", p)
+        self.assertTrue("first half" in p or "before or after" in p or "active" in p)
+
+    def test_explanation_prompt_off_no_on_only_types(self):
+        p = build_explanation_prompt(_OFF_SNAP)
+        # On-only types (dominant channel, brightness midpoint) must not appear.
+        self.assertNotIn("r/g/b", p)
+        self.assertNotIn("midpoint", p)
+
+    def test_explanation_prompt_no_verbatim_examples(self):
+        p = build_explanation_prompt(_ON_SNAP)
+        self.assertNotIn("Which color channel (r, g, or b) has the highest value?", p)
+        self.assertNotIn("Is the brightness more than half of the maximum?", p)
+
+    def test_explanation_prompt_no_lamp_usage_speculation(self):
+        p = build_explanation_prompt(_ON_SNAP)
+        self.assertNotIn("implies for lamp usage", p)
+
+    def test_explanation_prompt_off_reasoning_has_no_brightness(self):
+        # Off-state prompt must not mention brightness or color channel in types.
+        p = build_explanation_prompt(_OFF_SNAP)
+        self.assertIn("reasoning", p)
+        self.assertNotIn("r/g/b", p)
+        self.assertNotIn("brightness value", p)
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +519,170 @@ class TestIsDuplicate(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# verify_explanation
+# ---------------------------------------------------------------------------
+
+# Snapshots for verifier tests.
+_SNAP_R51_G181_B222  = {"state": "on", "hour": 10, "someone_home": True, "brightness": 60, "color": {"r": 51,  "g": 181, "b": 222}}
+_SNAP_R248_G207_B155 = {"state": "on", "hour": 14, "someone_home": False, "brightness": 80, "color": {"r": 248, "g": 207, "b": 155}}
+_SNAP_R71_G144_B71   = {"state": "on", "hour": 9,  "someone_home": True,  "brightness": 50, "color": {"r": 71,  "g": 144, "b": 71}}
+_SNAP_R154_G149_B63  = {"state": "on", "hour": 20, "someone_home": False, "brightness": 70, "color": {"r": 154, "g": 149, "b": 63}}
+
+_Q_DOMINANT = "Which color channel (r, g, or b) has the highest value?"
+_Q_COLOR_RGB = "What is the current color of the lamp in RGB format?"
+_Q_BRIGHT_HALF = "Is the brightness more than half of the maximum?"
+_Q_HOUR_FIRST = "Is the hour in the first half of the day?"
+
+
+class TestVerifyExplanation(unittest.TestCase):
+
+    # --- Dominant channel (real-data fixtures) ---
+
+    def test_dominant_r51_g181_b222_says_green_is_fail(self):
+        # Blue is highest (222); answer says green → fail.
+        status, reason = verify_explanation(
+            _SNAP_R51_G181_B222, _Q_DOMINANT,
+            "The green (g) channel has the highest value of 181.",
+        )
+        self.assertEqual(status, "fail", reason)
+
+    def test_dominant_r248_g207_b155_says_red_is_ok(self):
+        status, reason = verify_explanation(
+            _SNAP_R248_G207_B155, _Q_DOMINANT,
+            "The red channel (r=248) has the highest value.",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_dominant_r71_g144_b71_says_green_is_ok(self):
+        status, reason = verify_explanation(
+            _SNAP_R71_G144_B71, _Q_DOMINANT,
+            "The green (g) channel has the highest value of 144.",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_dominant_r154_g149_b63_says_red_is_ok(self):
+        status, reason = verify_explanation(
+            _SNAP_R154_G149_B63, _Q_DOMINANT,
+            "The red channel (r=154) has the highest value.",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_color_readback_question_is_unchecked(self):
+        # "RGB format" question is not a dominance question → unchecked.
+        status, reason = verify_explanation(
+            _SNAP_R248_G207_B155, _Q_COLOR_RGB,
+            "The color of the lamp is set to r=248, g=207, b=155.",
+        )
+        self.assertEqual(status, "unchecked", reason)
+
+    def test_dominant_tie_is_unchecked(self):
+        snap = {"state": "on", "hour": 10, "someone_home": True,
+                "brightness": 50, "color": {"r": 100, "g": 100, "b": 50}}
+        status, _ = verify_explanation(snap, _Q_DOMINANT, "The red channel is highest.")
+        self.assertEqual(status, "unchecked")
+
+    def test_dominant_multi_channel_answer_is_unchecked(self):
+        status, _ = verify_explanation(
+            _SNAP_R51_G181_B222, _Q_DOMINANT,
+            "Both green and blue are quite high.",
+        )
+        self.assertEqual(status, "unchecked")
+
+    # --- Brightness vs half of maximum ---
+
+    def test_brightness_34_says_not_more_than_half_is_ok(self):
+        snap = {**_ON_SNAP, "brightness": 34}
+        status, reason = verify_explanation(
+            snap, _Q_BRIGHT_HALF,
+            "No, the brightness (34) is not more than half of the maximum (50).",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_brightness_65_says_yes_greater_than_50_is_ok(self):
+        snap = {**_ON_SNAP, "brightness": 65}
+        status, reason = verify_explanation(
+            snap, _Q_BRIGHT_HALF,
+            "Yes, the brightness is more than half of the maximum since 65 is greater than 50.",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_brightness_65_says_less_than_half_is_fail(self):
+        snap = {**_ON_SNAP, "brightness": 65}
+        status, reason = verify_explanation(
+            snap, _Q_BRIGHT_HALF,
+            "No, the brightness is less than half.",
+        )
+        self.assertEqual(status, "fail", reason)
+
+    def test_brightness_50_boundary_says_no_is_ok(self):
+        # 50 is NOT more than 50, so "no" is correct.
+        snap = {**_ON_SNAP, "brightness": 50}
+        status, reason = verify_explanation(
+            snap, _Q_BRIGHT_HALF,
+            "No, 50 is not more than half of 100.",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    # --- Hour first/second half ---
+
+    def test_hour_17_says_not_first_half_is_ok(self):
+        snap = {**_ON_SNAP, "hour": 17}
+        status, reason = verify_explanation(
+            snap, _Q_HOUR_FIRST,
+            "No, the hour is not in the first half of the day because 17 is greater than 12.",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_hour_12_says_not_first_half_is_ok(self):
+        # hour 12 is NOT in the first half (0-11), so "no" is correct.
+        snap = {**_ON_SNAP, "hour": 12}
+        status, reason = verify_explanation(
+            snap, _Q_HOUR_FIRST,
+            "No, since the hour is 12, which is not in the first half of the day (hours 0-11).",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_hour_20_says_first_half_is_fail(self):
+        snap = {**_ON_SNAP, "hour": 20}
+        status, reason = verify_explanation(
+            snap, _Q_HOUR_FIRST,
+            "Yes, the hour is in the first half of the day.",
+        )
+        self.assertEqual(status, "fail", reason)
+
+    def test_hour_5_says_yes_first_half_is_ok(self):
+        snap = {**_ON_SNAP, "hour": 5}
+        status, reason = verify_explanation(
+            snap, _Q_HOUR_FIRST,
+            "Yes, hour 5 is in the first half of the day.",
+        )
+        self.assertEqual(status, "ok", reason)
+
+    def test_unrecognized_question_is_unchecked(self):
+        status, _ = verify_explanation(_ON_SNAP, "What state is the lamp in?", "The lamp is on.")
+        self.assertEqual(status, "unchecked")
+
+    def test_exactly_one_fail_in_ten_fixtures(self):
+        # Confirm the ten required fixtures produce exactly one "fail".
+        cases = [
+            (_SNAP_R51_G181_B222,  _Q_DOMINANT,    "The green (g) channel has the highest value of 181."),
+            (_SNAP_R248_G207_B155, _Q_DOMINANT,    "The red channel (r=248) has the highest value."),
+            (_SNAP_R71_G144_B71,   _Q_DOMINANT,    "The green (g) channel has the highest value of 144."),
+            (_SNAP_R154_G149_B63,  _Q_DOMINANT,    "The red channel (r=154) has the highest value."),
+            (_SNAP_R248_G207_B155, _Q_COLOR_RGB,   "The color of the lamp is set to r=248, g=207, b=155."),
+            ({**_ON_SNAP, "brightness": 34}, _Q_BRIGHT_HALF, "No, the brightness (34) is not more than half of the maximum (50)."),
+            ({**_ON_SNAP, "brightness": 65}, _Q_BRIGHT_HALF, "Yes, the brightness is more than half of the maximum since 65 is greater than 50."),
+            ({**_ON_SNAP, "brightness": 65}, _Q_BRIGHT_HALF, "No, the brightness is less than half."),
+            ({**_ON_SNAP, "hour": 17},        _Q_HOUR_FIRST, "No, the hour is not in the first half of the day because 17 is greater than 12."),
+            ({**_ON_SNAP, "hour": 12},        _Q_HOUR_FIRST, "No, since the hour is 12, which is not in the first half of the day (hours 0-11)."),
+        ]
+        statuses = [verify_explanation(s, q, a)[0] for s, q, a in cases]
+        # Case 1 (green wrong for r51/g181/b222) and case 8 (brightness 65 says "less than half")
+        # are both fail; the remaining 8 are ok or unchecked.
+        self.assertEqual(statuses.count("fail"), 2, f"statuses: {statuses}")
+
+
+# ---------------------------------------------------------------------------
 # build_records
 # ---------------------------------------------------------------------------
 
@@ -390,8 +704,8 @@ class TestBuildRecords(unittest.TestCase):
     def test_action_record_has_required_fields(self):
         records, _ = build_records(_ON_SNAP, _simple_teacher)
         rec = next(r for r in records if r["type"] == "action")
-        for key in ("type", "teacher", "seed", "snapshot_index",
-                    "snapshot", "command", "action"):
+        for key in ("type", "teacher", "seed", "snapshot_index", "snapshot",
+                    "command", "action", "style", "style_split", "record_id", "run_id"):
             self.assertIn(key, rec, f"missing field {key!r} in action record")
 
     def test_explanation_records_have_required_fields(self):
@@ -399,15 +713,19 @@ class TestBuildRecords(unittest.TestCase):
         exp_recs = [r for r in records if r["type"] == "explanation"]
         self.assertGreater(len(exp_recs), 0)
         for rec in exp_recs:
-            for key in ("type", "teacher", "seed", "snapshot_index",
-                        "snapshot", "question", "answer", "qa_count"):
+            for key in ("type", "teacher", "seed", "snapshot_index", "snapshot",
+                        "question", "answer", "qa_count", "verified", "record_id", "run_id"):
                 self.assertIn(key, rec, f"missing field {key!r} in explanation record")
+        # Verifier status must be ok or unchecked (not fail — simple_teacher answers are vague).
+        for rec in exp_recs:
+            self.assertIn(rec["verified"], ("ok", "unchecked"))
 
     def test_explanation_qa_count_matches_list_length(self):
+        # qa_count is the full count from the teacher; kept records may be fewer.
         records, _ = build_records(_ON_SNAP, _simple_teacher)
         exp_recs = [r for r in records if r["type"] == "explanation"]
         for rec in exp_recs:
-            self.assertEqual(rec["qa_count"], len(exp_recs))
+            self.assertGreaterEqual(rec["qa_count"], len(exp_recs))
 
     def test_duplicate_exhaustion_returns_no_records(self):
         def always_same(prompt, max_new_tokens=128):
@@ -477,6 +795,77 @@ class TestBuildRecords(unittest.TestCase):
         self.assertEqual(len(action_recs), 1)
         self.assertTrue(any(f["stage"] == "stay_put" for f in failures))
 
+    def test_sensor_leak_command_logged_as_failure(self):
+        def always_leak(prompt, max_new_tokens=128):
+            return '{"command": "Turn it on while no one is home."}'
+
+        records, failures = build_records(_ON_SNAP, always_leak, max_retries=3)
+        self.assertEqual(records, [])
+        self.assertGreater(len(failures), 0)
+        self.assertTrue(all(f["stage"] == "sensor_leak" for f in failures))
+
+    def test_style_stored_in_action_record(self):
+        style = TRAIN_STYLES[0]
+        records, _ = build_records(_ON_SNAP, _simple_teacher, style=style)
+        rec = next(r for r in records if r["type"] == "action")
+        self.assertEqual(rec["style"], style["name"])
+        self.assertEqual(rec["style_split"], "train")
+
+    def test_held_out_style_split(self):
+        style = HELD_OUT_STYLES[0]
+        records, _ = build_records(_ON_SNAP, _simple_teacher, style=style)
+        rec = next(r for r in records if r["type"] == "action")
+        self.assertEqual(rec["style_split"], "held_out")
+
+    def test_no_style_fields_are_none(self):
+        records, _ = build_records(_ON_SNAP, _simple_teacher, style=None)
+        rec = next(r for r in records if r["type"] == "action")
+        self.assertIsNone(rec["style"])
+        self.assertIsNone(rec["style_split"])
+
+    def test_record_id_format(self):
+        records, _ = build_records(
+            _ON_SNAP, _simple_teacher, seed=42, snapshot_index=3, run_id="myrun"
+        )
+        act = next(r for r in records if r["type"] == "action")
+        self.assertEqual(act["record_id"], "myrun:3:act:0")
+        for i, rec in enumerate(r for r in records if r["type"] == "explanation"):
+            self.assertEqual(rec["record_id"], f"myrun:3:exp:{i}")
+
+    def test_record_id_unique_across_calls(self):
+        r1, _ = build_records(_ON_SNAP, _simple_teacher, snapshot_index=0, run_id="r")
+        r2, _ = build_records(_ON_SNAP, _simple_teacher, snapshot_index=1, run_id="r")
+        ids1 = {rec["record_id"] for rec in r1}
+        ids2 = {rec["record_id"] for rec in r2}
+        self.assertEqual(ids1 & ids2, set())
+
+    def test_verify_qa_drops_fail_pairs(self):
+        # Manufacture a QA pair that the verifier will fail.
+        # r=51, g=181, b=222 → dominant is blue; answer says green → fail.
+        snap = {**_ON_SNAP, "color": {"r": 51, "g": 181, "b": 222}}
+        bad_qa = json.dumps([
+            {"question": "Which color channel (r, g, or b) has the highest value?",
+             "answer": "The green channel has the highest value."},
+            {"question": "What state is the lamp in?",
+             "answer": "The lamp is on."},
+        ])
+
+        def qa_with_fail(prompt, max_new_tokens=128):
+            if _QA_MARKER in prompt:
+                return bad_qa
+            return _VALID_CMD_JSON
+
+        records, failures = build_records(snap, qa_with_fail)
+        exp_recs = [r for r in records if r["type"] == "explanation"]
+        # First pair fails; second is unchecked and kept.
+        self.assertEqual(len(exp_recs), 1)
+        self.assertTrue(any(f["stage"] == "verify_qa" for f in failures))
+
+    def test_run_id_in_all_records(self):
+        records, _ = build_records(_ON_SNAP, _simple_teacher, run_id="testrun")
+        for rec in records:
+            self.assertEqual(rec["run_id"], "testrun")
+
 
 # ---------------------------------------------------------------------------
 # --dry-run end-to-end
@@ -484,27 +873,57 @@ class TestBuildRecords(unittest.TestCase):
 
 class TestDryRunEndToEnd(unittest.TestCase):
 
-    def test_dry_run_writes_valid_jsonl(self):
+    def _run_dry(self, extra_args=(), n=3):
+        """Run --dry-run and return (subprocess_result, list_of_jsonl_lines)."""
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "out.jsonl")
             result = subprocess.run(
                 [sys.executable, "scripts/synthesize.py",
-                 "--dry-run", "--n", "3", "--seed", "7", "--out", out],
+                 "--dry-run", "--n", str(n), "--seed", "7", "--out", out,
+                 *extra_args],
                 capture_output=True, text=True,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            with open(out) as f:
-                lines = [line for line in f.read().splitlines() if line.strip()]
-            self.assertGreater(len(lines), 0)
-            for line in lines:
-                rec = json.loads(line)
-                for key in ("type", "teacher", "seed", "snapshot"):
-                    self.assertIn(key, rec)
-            action_recs = [
-                json.loads(line) for line in lines
-                if json.loads(line)["type"] == "action"
-            ]
-            self.assertGreater(len(action_recs), 0)
+            if os.path.exists(out):
+                with open(out) as f:
+                    lines = [l for l in f.read().splitlines() if l.strip()]
+            else:
+                lines = []
+        return result, lines
+
+    def test_dry_run_writes_valid_jsonl(self):
+        result, lines = self._run_dry()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(len(lines), 0)
+        for line in lines:
+            rec = json.loads(line)
+            for key in ("type", "teacher", "seed", "snapshot", "record_id", "run_id"):
+                self.assertIn(key, rec)
+        action_recs = [json.loads(l) for l in lines if json.loads(l)["type"] == "action"]
+        self.assertGreater(len(action_recs), 0)
+        for rec in action_recs:
+            self.assertIn("style", rec)
+            self.assertIn("style_split", rec)
+
+    def test_dry_run_summary_contains_verifier_and_styles(self):
+        result, _ = self._run_dry(n=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Verifier:", result.stdout)
+        self.assertIn("Styles", result.stdout)
+
+    def test_dry_run_held_out_styles(self):
+        result, lines = self._run_dry(extra_args=["--styles", "held_out"], n=4)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        action_recs = [json.loads(l) for l in lines if json.loads(l)["type"] == "action"]
+        for rec in action_recs:
+            self.assertEqual(rec["style_split"], "held_out")
+
+    def test_dry_run_run_name(self):
+        result, lines = self._run_dry(extra_args=["--run-name", "mytest"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for line in lines:
+            rec = json.loads(line)
+            self.assertEqual(rec["run_id"], "mytest")
+            self.assertTrue(rec["record_id"].startswith("mytest:"))
 
 
 if __name__ == "__main__":

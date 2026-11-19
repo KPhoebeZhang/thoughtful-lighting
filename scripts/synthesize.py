@@ -20,7 +20,13 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from state_model import random_snapshot
-from synthesis import _QA_MARKER, build_records
+from synthesis import (
+    _QA_MARKER,
+    TRAIN_STYLES,
+    HELD_OUT_STYLES,
+    STYLES,
+    build_records,
+)
 
 # ---------------------------------------------------------------------------
 # Scripted responses for --dry-run
@@ -37,6 +43,7 @@ _DUMMY_COMMANDS = [
 
 # Separate QA fixtures for on- and off-state so dry-run output is not misleading.
 # DummyTeacher detects state by checking "  state: off" in the prompt (from _describe_state).
+# Answers are intentionally vague so the verifier returns "unchecked" (not "fail").
 _DUMMY_QA_ON = json.dumps([
     {"question": "What state is the lamp in?",
      "answer": "The lamp is on."},
@@ -49,9 +56,9 @@ _DUMMY_QA_ON = json.dumps([
     {"question": "Is someone home?",
      "answer": "The someone_home field indicates whether a person is present."},
     {"question": "Is the brightness more than half of the maximum?",
-     "answer": "Half of the maximum brightness of 100 is 50; whether this value exceeds 50 depends on the specific brightness shown."},
-    {"question": "Which color channel has the highest value?",
-     "answer": "Comparing the r, g, and b values shows which channel is dominant."},
+     "answer": "Half of the maximum is 50; the answer depends on the specific value shown."},
+    {"question": "Which channel is dominant?",
+     "answer": "Comparing the r, g, and b values shows which channel is largest."},
 ])
 
 _DUMMY_QA_OFF = json.dumps([
@@ -63,8 +70,8 @@ _DUMMY_QA_OFF = json.dumps([
      "answer": "The someone_home field indicates whether a person is present."},
     {"question": "Is the hour in the first half of the day?",
      "answer": "Hours 0 through 11 are in the first half of the 0-23 range."},
-    {"question": "Is the lamp at maximum brightness?",
-     "answer": "The lamp is off and has no active brightness setting."},
+    {"question": "Does the lamp have any active output settings?",
+     "answer": "The lamp is off and has no active output settings right now."},
 ])
 
 
@@ -154,10 +161,23 @@ def main():
                         help="Jaccard similarity threshold for duplicate detection (default 0.5)")
     parser.add_argument("--max-retries", type=int, default=3,
                         help="max attempts per snapshot to find a diverse command (default 3)")
+    parser.add_argument("--styles", choices=("train", "held_out", "all"), default="train",
+                        help="which style pool to draw from (default train)")
+    parser.add_argument("--run-name",
+                        help="run identifier for record_id (default: output filename stem)")
     args = parser.parse_args()
 
     if not args.dry_run and not args.model_path:
         parser.error("--model-path is required unless --dry-run is set")
+
+    run_id = args.run_name or os.path.splitext(os.path.basename(args.out))[0]
+
+    if args.styles == "train":
+        available_styles = list(TRAIN_STYLES)
+    elif args.styles == "held_out":
+        available_styles = list(HELD_OUT_STYLES)
+    else:
+        available_styles = list(STYLES)
 
     if args.dry_run:
         teacher = DummyTeacher()
@@ -171,17 +191,23 @@ def main():
         teacher = make_teacher(args.model_path)
         teacher_name = os.path.basename(args.model_path.rstrip("/\\"))
 
-    rng = random.Random(args.seed)
+    rng        = random.Random(args.seed)
+    style_rng  = random.Random(args.seed ^ 0x5A5A5A5A)
+    qa_rng     = random.Random(args.seed ^ 0xA5A5A5A5)
+
     seen_commands = []
     kept_actions = 0
     kept_explanations = 0
     failures_by_reason = collections.Counter()
+    style_counts = collections.Counter()
+    verify_counts = collections.Counter()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 
     with open(args.out, "w") as f:
         for i in range(args.n):
             snapshot = random_snapshot(rng)
+            style = style_rng.choice(available_styles)
             records, fails = build_records(
                 snapshot,
                 teacher,
@@ -191,6 +217,9 @@ def main():
                 seed=args.seed,
                 snapshot_index=i,
                 diversity_threshold=args.diversity_threshold,
+                style=style,
+                qa_rng=qa_rng,
+                run_id=run_id,
             )
             for rec in records:
                 f.write(json.dumps(rec) + "\n")
@@ -198,16 +227,25 @@ def main():
                 if rec["type"] == "action":
                     seen_commands.append(rec["command"])
                     kept_actions += 1
+                    style_counts[rec["style"]] += 1
                 elif rec["type"] == "explanation":
                     kept_explanations += 1
+                    verify_counts[rec["verified"]] += 1
             for fail in fails:
                 failures_by_reason[f"{fail['stage']}: {fail['reason']}"] += 1
+                if fail["stage"] == "verify_qa":
+                    verify_counts["fail"] += 1
 
     total_failures = sum(failures_by_reason.values())
     print(f"Kept: {kept_actions} action records, {kept_explanations} explanation records")
     print(f"Failures: {total_failures}")
     for reason, count in failures_by_reason.most_common():
         print(f"  {count:4d}  {reason}")
+    print(f"Verifier: ok={verify_counts['ok']}  unchecked={verify_counts['unchecked']}  fail={verify_counts['fail']}")
+    print(f"Styles ({args.styles}):")
+    for name, count in style_counts.most_common():
+        split = "held_out" if any(s["name"] == name for s in HELD_OUT_STYLES) else "train"
+        print(f"  {count:4d}  {name} ({split})")
 
 
 if __name__ == "__main__":
